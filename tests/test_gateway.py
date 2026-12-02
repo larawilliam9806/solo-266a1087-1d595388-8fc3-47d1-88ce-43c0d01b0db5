@@ -16,13 +16,29 @@ class ScriptedGenerator:
     ``scripts`` maps a prompt to its list of fragments.  If ``gate_prompt`` is
     given, the stream for that prompt blocks after its first fragment until
     ``release_gate`` is set, which lets a test freeze one job mid-generation.
+
+    ``retry_scripts`` optionally maps a prompt to the fragments used by the
+    second attempt (``stream(prompt, attempt=1)``); by default a retry replays
+    the same script.  ``fail`` maps an attempt number to the (prompt, count at
+    which to raise) pair, so a test can make the first or the retry attempt
+    fail mid-stream.
     """
 
-    def __init__(self, scripts, gate_prompt=None, fragment_delay=0.0):
+    def __init__(
+        self,
+        scripts,
+        gate_prompt=None,
+        fragment_delay=0.0,
+        retry_scripts=None,
+        fail=None,
+    ):
         self.scripts = scripts
+        self.retry_scripts = retry_scripts or {}
         self.started = []
+        self.attempts = []
         self.finished = []
         self.pulled = {}
+        self.fail = fail or {}
         self.gate_prompt = gate_prompt
         self.gate_hit = asyncio.Event()
         self.release_gate = asyncio.Event()
@@ -31,10 +47,16 @@ class ScriptedGenerator:
     def reply_for(self, prompt):
         return "".join(self.scripts.get(prompt, []))
 
-    async def stream(self, prompt):
+    async def stream(self, prompt, attempt=0):
         self.started.append(prompt)
-        pulled = self.pulled.setdefault(prompt, [])
-        for fragment in self.scripts.get(prompt, []):
+        self.attempts.append((prompt, attempt))
+        source = self.scripts if attempt == 0 else self.retry_scripts
+        fragments = source.get(prompt, self.scripts.get(prompt, []))
+        pulled = self.pulled.setdefault(prompt if attempt == 0 else (prompt, attempt), [])
+        fail_at = self.fail.get(attempt)
+        for fragment in fragments:
+            if fail_at is not None and fail_at[0] == prompt and len(pulled) == fail_at[1]:
+                raise RuntimeError("scripted generator failure")
             pulled.append(fragment)
             yield fragment
             if self.fragment_delay:
@@ -42,7 +64,10 @@ class ScriptedGenerator:
             if prompt == self.gate_prompt and len(pulled) == 1:
                 self.gate_hit.set()
                 await self.release_gate.wait()
+        if fail_at is not None and fail_at[0] == prompt:
+            raise RuntimeError("scripted generator failure")
         self.finished.append(prompt)
+
 
 
 class SSEReader:
@@ -110,9 +135,12 @@ def done_of(events):
 
 @pytest.fixture
 def make_client(aiohttp_client):
-    async def _make(scripts, gate_prompt=None, fragment_delay=0.0):
+    async def _make(scripts, gate_prompt=None, fragment_delay=0.0, **generator_kw):
         generator = ScriptedGenerator(
-            scripts, gate_prompt=gate_prompt, fragment_delay=fragment_delay
+            scripts,
+            gate_prompt=gate_prompt,
+            fragment_delay=fragment_delay,
+            **generator_kw,
         )
         app = create_app(generator)
         client = await aiohttp_client(app)
@@ -121,10 +149,11 @@ def make_client(aiohttp_client):
     return _make
 
 
-async def _post_job(client, prompt, stop_words=None):
-    response = await client.post(
-        "/api/jobs", json={"prompt": prompt, "stop_words": stop_words or []}
-    )
+async def _post_job(client, prompt, stop_words=None, demo=None):
+    body = {"prompt": prompt, "stop_words": stop_words or []}
+    if demo is not None:
+        body["demo"] = demo
+    response = await client.post("/api/jobs", json=body)
     assert response.status == 201, await response.text()
     return await response.json()
 
@@ -418,3 +447,254 @@ async def test_stop_word_and_pause_together(make_client):
     assert combined == "keep this "
     assert done_of(rest)["matched"] == "SECRET"
     assert generator.pulled["p"] == ["keep ", "this ", "SEC", "RET"]
+
+
+# ---------------------------------------------------------------------------
+# Retry: generator fails mid-stream, gateway re-runs the original request,
+# aligns the retried text against the buffer and continues the same cursor.
+# ---------------------------------------------------------------------------
+
+
+async def test_retry_aligns_prefix_and_appends_only_new_text(make_client):
+    first = ["您", "好，", "退"]
+    retried = ["您好，退", "款申请", "提交后", "一般会"]
+    client, generator = await make_client(
+        {"p": first},
+        retry_scripts={"p": retried},
+        fail={0: ("p", 3)},
+    )
+    job = await _post_job(client, "p")
+
+    events = await SSEReader(await client.get(job["stream_url"])).collect_until_done()
+
+    chunk_events = [event for event in events if event["event"] == "chunk"]
+    texts = [event["parsed"]["text"] for event in chunk_events]
+    # The first attempt published "您好，退"; the retry drops that prefix
+    # (including the part that is new inside its own first token) and appends
+    # only what follows.
+    assert texts == ["您", "好，", "退", "款申请", "提交后", "一般会"]
+    assert "".join(texts) == "".join(retried)
+    assert [event["parsed"]["index"] for event in chunk_events] == list(range(len(texts)))
+    # The SSE cursor is continuous: one retry marker between the two attempts.
+    assert [event["event"] for event in events] == (
+        ["start"] + ["chunk"] * 3 + ["retry"] + ["chunk"] * 3 + ["done"]
+    )
+    assert [event["id"] for event in events] == list(range(len(events)))
+
+    retry_event = [event for event in events if event["event"] == "retry"][0]
+    assert retry_event["parsed"]["attempt"] == 2
+    assert retry_event["parsed"]["char_count"] == 4
+
+    done = done_of(events)
+    assert done["reason"] == "natural"
+    assert done["attempts"] == 2
+    assert done["retry_outcome"] == "aligned"
+    assert done["interrupted"] is False
+    # Same job: two attempts of the original prompt, no new job created.
+    assert generator.attempts == [("p", 0), ("p", 1)]
+    status = await _status(client, job["job_id"])
+    assert status["state"] == "done" and status["attempts"] == 2
+
+
+async def test_retry_stop_word_cut_after_aligned_prefix(make_client):
+    client, generator = await make_client(
+        {"p": ["alpha ", "beta ", "gam"]},
+        retry_scripts={"p": ["alpha ", "beta ", "gamma ", "STOP", "late"]},
+        fail={0: ("p", 3)},
+    )
+    job = await _post_job(client, "p", ["STOP"])
+
+    events = await SSEReader(await client.get(job["stream_url"])).collect_until_done()
+
+    assert "".join(chunks_of(events)) == "alpha beta gamma "
+    done = done_of(events)
+    assert done["reason"] == "stopword"
+    assert done["matched"] == "STOP"
+    assert done["attempts"] == 2
+    assert done["retry_outcome"] == "aligned"
+    assert done["interrupted"] is False
+    # The retry stopped pulling at the stop word, exactly like a first run.
+    assert generator.pulled[("p", 1)] == ["alpha ", "beta ", "gamma ", "STOP"]
+
+
+async def test_retry_prefix_mismatch_keeps_buffer_and_moves_on(make_client):
+    client, _generator = await make_client(
+        {"p": ["您", "好，", "退"], "q": ["next"]},
+        retry_scripts={"p": ["您好，申", "请"]},
+        fail={0: ("p", 3)},
+    )
+    job = await _post_job(client, "p")
+    other = await _post_job(client, "q")
+
+    reader = SSEReader(await client.get(job["stream_url"]))
+    events = await reader.collect_until_done()
+    assert "".join(chunks_of(events)) == "您好，退"
+    done = done_of(events)
+    assert done["reason"] == "error"
+    assert done["interrupted"] is True
+    assert done["retry_outcome"] == "prefix_mismatch"
+    status = await _status(client, job["job_id"])
+    assert status["state"] == "done" and status["interrupted"] is True
+
+    # The next queued reply is processed right after the interrupted one.
+    other_events = await SSEReader(
+        await client.get(other["stream_url"])
+    ).collect_until_done()
+    assert "".join(chunks_of(other_events)) == "next"
+    assert done_of(other_events)["reason"] == "natural"
+
+
+async def test_retry_ending_before_prefix_is_interrupted(make_client):
+    client, _generator = await make_client(
+        {"p": ["a", "b", "c"], "q": ["next"]},
+        retry_scripts={"p": ["a"]},
+        fail={0: ("p", 2)},
+    )
+    job = await _post_job(client, "p")
+    other = await _post_job(client, "q")
+
+    events = await SSEReader(await client.get(job["stream_url"])).collect_until_done()
+    assert "".join(chunks_of(events)) == "ab"
+    done = done_of(events)
+    assert done["reason"] == "error"
+    assert done["retry_outcome"] == "prefix_incomplete"
+    assert done["interrupted"] is True
+
+    other_events = await SSEReader(
+        await client.get(other["stream_url"])
+    ).collect_until_done()
+    assert "".join(chunks_of(other_events)) == "next"
+
+
+async def test_retry_failing_again_is_interrupted_once(make_client):
+    client, generator = await make_client(
+        {"p": ["a", "b", "c"], "q": ["next"]},
+        fail={0: ("p", 2), 1: ("p", 1)},
+    )
+    job = await _post_job(client, "p")
+    other = await _post_job(client, "q")
+
+    events = await SSEReader(await client.get(job["stream_url"])).collect_until_done()
+    assert "".join(chunks_of(events)) == "ab"
+    done = done_of(events)
+    assert done["reason"] == "error"
+    assert done["retry_outcome"] == "failed"
+    assert done["interrupted"] is True
+    # Exactly two attempts of the original prompt: no endless retry loop.
+    assert generator.attempts[:2] == [("p", 0), ("p", 1)]
+
+    other_events = await SSEReader(
+        await client.get(other["stream_url"])
+    ).collect_until_done()
+    assert "".join(chunks_of(other_events)) == "next"
+
+
+async def test_retry_respects_paused_delivery_and_cursor(make_client):
+    client, _generator = await make_client(
+        {"p": ["one ", "two "]},
+        retry_scripts={"p": ["one ", "two ", "three ", "four"]},
+        fail={0: ("p", 2)},
+    )
+    job = await _post_job(client, "p")
+    reader = SSEReader(await client.get(job["stream_url"]))
+    seen = []
+    while len(seen) < 2:
+        event = await reader.next_event(timeout=5)
+        assert event is not None
+        if event["event"] == "chunk":
+            seen.append(event)
+    reader.close()
+
+    # A page that reconnects with its cursor during the retry still gets
+    # exactly the tail, once, from the same job.
+    resumed = SSEReader(
+        await client.get(job["stream_url"] + f"?after={seen[-1]['id']}")
+    )
+    events = await resumed.collect_until_done()
+    assert [event["event"] for event in events] == ["retry", "chunk", "chunk", "done"]
+    assert "".join(chunks_of(events)) == "three four"
+    assert done_of(events)["retry_outcome"] == "aligned"
+
+
+async def test_demo_modes_validate_and_use_local_generator(aiohttp_client):
+    from app.generator import LocalGenerator
+
+    app = create_app(LocalGenerator(0))
+    client = await aiohttp_client(app)
+
+    bad = await client.post("/api/jobs", json={"prompt": "x", "demo": "nope"})
+    assert bad.status == 400
+
+    aligned = await _post_job(client, "我想申请退款", demo="aligned")
+    events = await SSEReader(
+        await client.get(aligned["stream_url"])
+    ).collect_until_done()
+    assert done_of(events)["reason"] == "natural"
+    assert done_of(events)["retry_outcome"] == "aligned"
+    assert "".join(chunks_of(events)) == LocalGenerator(0).reply_for("我想申请退款")
+    assert "retry" in [event["event"] for event in events]
+
+    mismatch = await _post_job(client, "我想申请退款", demo="mismatch")
+    events = await SSEReader(
+        await client.get(mismatch["stream_url"])
+    ).collect_until_done()
+    done = done_of(events)
+    assert done["reason"] == "error"
+    assert done["retry_outcome"] == "prefix_mismatch"
+    # The published prefix is preserved exactly as first generated.
+    assert "".join(chunks_of(events)) == LocalGenerator(0).reply_for("我想申请退款")[:12]
+
+
+async def test_retry_while_delivery_paused_replays_from_buffer_once(make_client):
+    client, _generator = await make_client(
+        {"p": ["a", "b", "c"]},
+        retry_scripts={"p": ["a", "b", "c", "d", "e"]},
+        fail={0: ("p", 2)},
+    )
+    job = await _post_job(client, "p")
+    await client.post(f"/api/jobs/{job['job_id']}/pause")
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 5
+    while True:
+        status = await _status(client, job["job_id"])
+        if status["state"] == "done":
+            break
+        assert loop.time() < deadline
+        await asyncio.sleep(0.05)
+    assert status["retry_outcome"] == "aligned"
+    assert status["attempts"] == 2
+
+    # Delivery used the server buffer, not the page cursor: after resuming,
+    # every fragment arrives once in order, with no text repeated from the
+    # first attempt.
+    await client.post(f"/api/jobs/{job['job_id']}/resume")
+    events = await SSEReader(
+        await client.get(job["stream_url"])
+    ).collect_until_done()
+    assert "".join(chunks_of(events)) == "abcde"
+    done = done_of(events)
+    assert done["reason"] == "natural" and done["interrupted"] is False
+    assert [event["parsed"]["index"] for event in events if event["event"] == "chunk"] == [
+        0, 1, 2, 3, 4
+    ]
+
+
+async def test_retry_stop_word_can_span_retry_token_boundaries(make_client):
+    # The first attempt fails inside "SEC"; the retry uses different tokens in
+    # which the stop word "SECRET" spans two fragments.
+    client, generator = await make_client(
+        {"p": ["keep ", "SEC"]},
+        retry_scripts={"p": ["keep ", "SECR", "ET", "late"]},
+        fail={0: ("p", 2)},
+    )
+    job = await _post_job(client, "p", ["SECRET"])
+
+    events = await SSEReader(await client.get(job["stream_url"])).collect_until_done()
+    assert "".join(chunks_of(events)) == "keep "
+    done = done_of(events)
+    assert done["reason"] == "stopword"
+    assert done["matched"] == "SECRET"
+    assert done["retry_outcome"] == "aligned"
+    assert done["interrupted"] is False
+    assert generator.pulled[("p", 1)] == ["keep ", "SECR", "ET"]

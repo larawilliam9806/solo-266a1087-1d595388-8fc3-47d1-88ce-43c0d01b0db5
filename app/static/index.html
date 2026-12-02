@@ -88,6 +88,17 @@
     transition: border-color .15s, box-shadow .15s;
     font-family: inherit;
   }
+  select {
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    background: #0d1526;
+    color: var(--text);
+    padding: 9px 12px;
+    font-size: 13px;
+    font-family: inherit;
+    outline: none;
+  }
+  select:focus { border-color: var(--accent); }
   textarea { min-height: 96px; resize: vertical; }
   textarea:focus, input[type=text]:focus {
     border-color: var(--accent);
@@ -223,6 +234,13 @@
     display: none;
   }
   .notice.show { display: block; }
+  .interrupted {
+    display: inline-block;
+    margin-left: 4px;
+    color: var(--danger);
+    font-style: italic;
+    font-size: 12px;
+  }
   .toast {
     position: fixed;
     right: 22px;
@@ -285,6 +303,15 @@
       <button id="clear" class="ghost" type="button">清空会话</button>
       <span id="queueInfo" class="hint"></span>
     </div>
+    <div class="actions" style="margin-top: 4px">
+      <label for="demo" style="margin: 0">演示情形</label>
+      <select id="demo">
+        <option value="">正常生成（不报错）</option>
+        <option value="aligned">首轮报错 → 补跑对齐（同前缀，不同分片）</option>
+        <option value="mismatch">首轮报错 → 补跑前缀有出入</option>
+      </select>
+      <span class="hint" style="margin: 0">仅本地生成器支持；补跑会自动沿用原任务与 SSE 游标。</span>
+    </div>
     <div class="legend">
       <span class="q">排队中</span>
       <span>生成中</span>
@@ -306,6 +333,7 @@
   const jobsEl = document.getElementById("jobs");
   const promptEl = document.getElementById("prompt");
   const stopEl = document.getElementById("stopwords");
+  const demoEl = document.getElementById("demo");
   const startBtn = document.getElementById("start");
   const clearBtn = document.getElementById("clear");
   const queueInfo = document.getElementById("queueInfo");
@@ -350,7 +378,11 @@
     if (job.done) {
       if (job.status.reason === "natural") return { cls: "done", text: "自然结束" };
       if (job.status.reason === "stopword") return { cls: "done", text: "已停止（命中停词）" };
-      return { cls: "paused", text: "生成出错" };
+      return { cls: "paused", text: "已中断" };
+    }
+    if (job.retrying) {
+      if (job.paused) return { cls: "paused", text: "补跑中 · 暂停接收" };
+      return { cls: "running", text: "首轮出错 · 补跑核对前缀" };
     }
     if (job.paused) {
       if (job.status.state === "done") {
@@ -379,8 +411,22 @@
     }
     add(`已接收 <b>${job.lastIndex + 1}</b> 段`);
     add(`正文 <b>${job.text.length}</b> 字`);
+    if (typeof s.attempts === "number" && s.attempts > 1) {
+      add(`第 <b>${s.attempts}</b> 轮（首轮报错后补跑）`);
+    }
+    if (job.retrying && !job.done) {
+      add("<b>补跑中</b>：前缀对齐后只追加新正文");
+    }
     if (job.paused) {
       add(`服务端已生成 <b>${s.chunk_count ?? 0}</b> 段，等待恢复后补齐`);
+    }
+    if (job.done && job.status.interrupted) {
+      const reason = {
+        prefix_mismatch: "补跑前缀与已发送正文有出入",
+        prefix_incomplete: "补跑在对齐前结束",
+        failed: "补跑再次报错",
+      }[s.retry_outcome] || "生成中断";
+      add(`<b>已中断</b>：${reason}，已保留缓冲正文`);
     }
     if (job.done && typeof s.matched === "string" && s.matched !== "") {
       add(`命中停词 <b>${escapeHtml(s.matched)}</b>`);
@@ -399,7 +445,10 @@
       return;
     }
     const cursor = job.done ? "" : '<span class="cursor"></span>';
-    job.output.innerHTML = escapeHtml(job.text) + cursor;
+    const interrupted = job.done && job.status.interrupted
+      ? '<span class="interrupted">（此处中断，以下内容未生成）</span>'
+      : "";
+    job.output.innerHTML = escapeHtml(job.text) + interrupted + cursor;
     // Keep the latest text in view when the card overflows.
     const rect = job.el.getBoundingClientRect();
     if (rect.bottom < window.innerHeight + 40 && rect.top < 0) {
@@ -438,7 +487,6 @@
     job.lastIndex = data.index;
     renderOutput(job);
     renderMeta(job);
-    renderBadge(job);
   }
 
   function applyDone(job, data) {
@@ -481,10 +529,28 @@
       updateQueueInfo();
     });
 
+    source.addEventListener("retry", (event) => {
+      rememberSeq(job, event);
+      let data;
+      try { data = JSON.parse(event.data); } catch (_) { return; }
+      // The generator failed mid-stream; the gateway is re-running the original
+      // request on the same job.  Buffered text stays on screen; once the retry
+      // reproduces it character by character only the new text is appended.
+      job.retrying = true;
+      job.status.attempts = Math.max(job.status.attempts || 1, data.attempt || 2);
+      renderBadge(job);
+      renderMeta(job);
+      updateQueueInfo();
+      toast("生成器报错，正在用原请求补跑并核对已发送前缀");
+    });
+
     source.addEventListener("chunk", (event) => {
       rememberSeq(job, event);
       let data;
       try { data = JSON.parse(event.data); } catch (_) { return; }
+      // A chunk after the retry marker means the buffered prefix was matched
+      // and the stream is appending new text again.
+      if (job.retrying) job.retrying = false;
       applyChunk(job, data);
     });
 
@@ -492,6 +558,7 @@
       rememberSeq(job, event);
       let data;
       try { data = JSON.parse(event.data); } catch (_) { return; }
+      job.retrying = false;
       applyDone(job, data);
       source.close();
       job.eventSource = null;
@@ -517,11 +584,21 @@
       const resp = await fetch(`/api/jobs/${encodeURIComponent(job.jobId)}`);
       if (!resp.ok) return;
       const data = await resp.json();
-      job.status = Object.assign({}, job.status, data);
-      // Keep the pause indicator truthful even after a reconnect or reload.
-      // The SSE connection may still be catching up, so the done event, not
-      // this poll, finishes the rendering.
+      // The status poll only reflects the paused flag and counters; retry state
+      // and the done/interrupted rendering come from the SSE events.  The SSE
+      // connection may still be catching up, so a "done" poll does not finish
+      // the card.
+      if (!job.done && data.state !== "done") {
+        job.status.state = data.state;
+        if (typeof data.jobs_ahead === "number") job.status.jobs_ahead = data.jobs_ahead;
+      }
       job.paused = Boolean(data.paused);
+      if (typeof data.attempts === "number" && data.attempts > 1) {
+        job.status.attempts = data.attempts;
+      }
+      if (data.state === "done") {
+        job.status.chunk_count = data.chunk_count ?? job.status.chunk_count;
+      }
       renderBadge(job);
       renderMeta(job);
       updateQueueInfo();
@@ -598,6 +675,7 @@
       status: { state: "queued", jobs_ahead: 0, chunk_count: 0, matched: null },
       paused: false,
       done: false,
+      retrying: false,
     };
     job.pauseBtn.addEventListener("click", () => togglePause(job));
     job.reconnectBtn.addEventListener("click", () => {
@@ -634,6 +712,7 @@
         body: JSON.stringify({
           prompt,
           stop_words: parseStopWords(stopEl.value),
+          demo: demoEl.value || null,
         }),
       });
       if (!resp.ok) throw new Error((await resp.text()).trim() || `HTTP ${resp.status}`);

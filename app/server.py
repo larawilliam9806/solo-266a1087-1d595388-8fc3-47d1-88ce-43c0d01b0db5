@@ -13,6 +13,18 @@ Behavioural contract
   generation: events keep being appended to the job buffer.  On resume the
   buffer is replayed in order, each fragment exactly once.
 
+Retry contract
+--------------
+If the generator fails mid-stream, the gateway retries the *same job* once with
+the original request, continuing the same SSE cursor (``seq`` keeps increasing;
+no new job is created).  The retry runs the original stop words again and its
+publishable text is compared character by character with the text already in
+the job buffer.  Once the buffered prefix is fully matched, streaming resumes
+immediately with only the newly appended text.  If the prefix diverges, if the
+retry ends before the prefix is matched, or if the retry fails again, the text
+already buffered is kept and the job ends as ``error`` so the page can mark the
+card as interrupted and move on to the next queued reply.
+
 Cursor protocol
 ---------------
 Every buffered event has a monotonically increasing ``seq`` that is also sent
@@ -25,6 +37,7 @@ fragments even if it reconnects with a stale cursor.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -36,7 +49,7 @@ from pathlib import Path
 from aiohttp import web
 
 from .generator import LocalGenerator
-from .stopword import StopWordFilter
+from .stopword import PrefixAligner, PrefixMismatch, StopWordFilter
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -47,6 +60,11 @@ MAX_STOP_WORD_CHARS = 200
 HEARTBEAT_SECONDS = 15.0
 WAIT_SLICE_SECONDS = 1.0
 MAX_RETAINED_JOBS = 200
+# Demo scenarios that make the local generator fail its first attempt so the
+# retry path can be observed from the page.  "aligned" retries with a different
+# token segmentation but the same text; "mismatch" retries with an altered
+# character so the buffered prefix no longer matches.
+DEMO_MODES = frozenset({"aligned", "mismatch"})
 
 
 def _json_response(data, status: int = 200) -> web.Response:
@@ -87,6 +105,7 @@ class Job:
     prompt: str
     stop_words: list[str]
     created_at: float
+    demo: str | None = None
     state: str = "queued"  # queued -> running -> done
     delivery_paused: bool = False
     terminal: bool = False
@@ -94,6 +113,9 @@ class Job:
     matched: str | None = None
     chunk_count: int = 0
     char_count: int = 0
+    attempts: int = 0
+    retry_outcome: str | None = None
+    interrupted: bool = False
     subscribers: int = 0
     events: list[dict] = field(default_factory=list)
     cond: asyncio.Condition = field(default_factory=asyncio.Condition)
@@ -107,6 +129,9 @@ class Job:
             "matched": self.matched,
             "chunk_count": self.chunk_count,
             "char_count": self.char_count,
+            "attempts": self.attempts,
+            "retry_outcome": self.retry_outcome,
+            "interrupted": self.interrupted,
             "subscribers": self.subscribers,
         }
 
@@ -117,6 +142,7 @@ class Job:
     async def emit_start(self) -> None:
         async with self.cond:
             self.state = "running"
+            self.attempts = max(1, self.attempts)
             self._append_locked("start", {"job_id": self.id})
 
     async def emit_chunk(self, text: str) -> None:
@@ -126,11 +152,18 @@ class Job:
             self.char_count += len(text)
             self._append_locked("chunk", {"index": index, "text": text})
 
-    async def finish(self, reason: str, matched: str | None = None) -> None:
+    async def finish(
+        self,
+        reason: str,
+        matched: str | None = None,
+        *,
+        interrupted: bool = False,
+    ) -> None:
         async with self.cond:
             self.state = "done"
             self.reason = reason
             self.matched = matched
+            self.interrupted = interrupted
             self.terminal = True
             self._append_locked(
                 "done",
@@ -140,6 +173,9 @@ class Job:
                     "matched": matched,
                     "chunk_count": self.chunk_count,
                     "char_count": self.char_count,
+                    "attempts": self.attempts,
+                    "retry_outcome": self.retry_outcome,
+                    "interrupted": interrupted,
                 },
             )
 
@@ -150,12 +186,38 @@ class Job:
             return self.delivery_paused
 
 
+class _RetryIncomplete(Exception):
+    """Retry ended before it reproduced the buffered prefix."""
+
+
+class _StopwordHit(Exception):
+    """An attempt hit a stop word; ``word`` is the one that matched."""
+
+    def __init__(self, word: str | None):
+        self.word = word
+
+
 class Gateway:
     def __init__(self, generator):
         self.generator = generator
         self.jobs: dict[str, Job] = {}
         self._queue: asyncio.Queue[Job | None] = asyncio.Queue()
         self._worker: asyncio.Task | None = None
+        self._stream_kwargs = frozenset()
+        try:
+            parameters = inspect.signature(generator.stream).parameters
+        except (TypeError, ValueError):
+            return
+        # Optional generator-protocol keywords: the local generator accepts
+        # ``attempt`` (and ``demo``) so a retry can deliberately use a different
+        # token segmentation; other generators only need ``stream(prompt)``.
+        self._stream_kwargs = frozenset(
+            name
+            for name in ("attempt", "demo")
+            if name in parameters
+            and parameters[name].kind
+            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
 
     def start(self) -> None:
         if self._worker is None:
@@ -171,12 +233,15 @@ class Gateway:
             if not job.terminal:
                 await job.finish("aborted")
 
-    def create_job(self, prompt: str, stop_words: list[str]) -> Job:
+    def create_job(
+        self, prompt: str, stop_words: list[str], demo: str | None = None
+    ) -> Job:
         job = Job(
             id=uuid.uuid4().hex[:12],
             prompt=prompt,
             stop_words=stop_words,
             created_at=time.monotonic(),
+            demo=demo,
         )
         self.jobs[job.id] = job
         self._queue.put_nowait(job)
@@ -217,28 +282,144 @@ class Gateway:
 
     async def _process(self, job: Job) -> None:
         await job.emit_start()
+        try:
+            await self._attempt(job, attempt=0, aligner=None)
+            await job.finish("natural")
+            return
+        except _StopwordHit as hit:
+            await job.finish("stopword", hit.word)
+            return
+        except Exception:  # noqa: BLE001 - the first failure triggers the retry
+            if job.terminal:
+                return
+            job.retry_outcome = "failed"
+
+        # One retry with the original request, continuing the same buffer and
+        # SSE cursor.  It re-runs the stop words and is aligned against the
+        # buffer before anything new is published.
+        job.attempts = 2
+        async with job.cond:
+            job._append_locked(
+                "retry",
+                {
+                    "job_id": job.id,
+                    "attempt": job.attempts,
+                    "chunk_count": job.chunk_count,
+                    "char_count": job.char_count,
+                },
+            )
+
+        aligner = PrefixAligner(job.events, job.char_count)
+        try:
+            await self._attempt(job, attempt=1, aligner=aligner)
+        except _StopwordHit as hit:
+            if aligner.aligned:
+                # The retry hit the stop word after the whole prefix matched:
+                # nothing new to append, and the result is a normal stop-word end.
+                job.retry_outcome = "aligned"
+                await job.finish("stopword", hit.word)
+            else:
+                job.retry_outcome = "prefix_incomplete"
+                await job.finish("error", interrupted=True)
+            return
+        except PrefixMismatch:
+            job.retry_outcome = "prefix_mismatch"
+            await job.finish("error", interrupted=True)
+            return
+        except _RetryIncomplete:
+            job.retry_outcome = "prefix_incomplete"
+            await job.finish("error", interrupted=True)
+            return
+        except Exception:  # noqa: BLE001 - a second failure is terminal
+            job.retry_outcome = "failed"
+            if not job.terminal:
+                await job.finish("error", interrupted=True)
+            return
+
+        job.retry_outcome = "aligned"
+        await job.finish("natural")
+
+    async def _attempt(
+        self,
+        job: Job,
+        *,
+        attempt: int,
+        aligner: PrefixAligner | None,
+    ) -> None:
+        """Generate one attempt and publish its text.
+
+        ``aligner`` is ``None`` for the first attempt.  On the retry it drops
+        the characters that merely repeat the buffer and only publishes text
+        after the buffered prefix; :class:`PrefixMismatch` propagates to the
+        caller.  The stop-word filter is always re-created, so the retry applies
+        the original stop words to the retried text.
+        """
         stop_filter = StopWordFilter(job.stop_words)
 
         if stop_filter.matched:
             # An empty stop word matches before the first token is requested.
-            await job.finish("stopword", stop_filter.matched_word)
-            return
+            raise _StopwordHit(stop_filter.matched_word)
 
-        stream = self.generator.stream(job.prompt)
+        kwargs = {}
+        if "attempt" in self._stream_kwargs:
+            kwargs["attempt"] = attempt
+        if "demo" in self._stream_kwargs and job.demo is not None:
+            kwargs["demo"] = job.demo
+        try:
+            stream = self.generator.stream(job.prompt, **kwargs)
+        except TypeError:
+            if kwargs:
+                kwargs = {}
+                stream = self.generator.stream(job.prompt)
+            else:
+                raise
+
         try:
             async for token in stream:
+                if aligner is None:
+                    safe = stop_filter.feed(token)
+                    if safe:
+                        await job.emit_chunk(safe)
+                    if stop_filter.matched:
+                        # Stop pulling tokens immediately; the worker moves on
+                        # to the next queued job as soon as this is published.
+                        raise _StopwordHit(stop_filter.matched_word)
+                    continue
+
+                # Retry alignment.  Characters that reproduce the buffered
+                # prefix are dropped; alignment can complete mid-token, in
+                # which case the rest of that token is new text.
                 safe = stop_filter.feed(token)
                 if safe:
-                    await job.emit_chunk(safe)
+                    aligned, remainder = aligner.feed(safe)
+                else:
+                    aligned, remainder = aligner.aligned, ""
                 if stop_filter.matched:
-                    # Stop pulling tokens immediately; the worker moves on to
-                    # the next queued job as soon as this is published.
-                    await job.finish("stopword", stop_filter.matched_word)
-                    return
+                    if not aligned:
+                        # The stop word fired before the buffered prefix was
+                        # reproduced: the retry can never match the buffer.
+                        raise PrefixMismatch(
+                            aligner.position, "", stop_filter.matched_word or ""
+                        )
+                    if remainder:
+                        await job.emit_chunk(remainder)
+                    raise _StopwordHit(stop_filter.matched_word)
+                if remainder:
+                    await job.emit_chunk(remainder)
+
             tail = stop_filter.flush()
             if tail:
-                await job.emit_chunk(tail)
-            await job.finish("natural")
+                if aligner is None:
+                    await job.emit_chunk(tail)
+                else:
+                    _aligned, remainder = aligner.feed(tail)
+                    if remainder:
+                        await job.emit_chunk(remainder)
+                # A tail that is still inside the buffered prefix is not new
+                # text; the completeness check below handles it.
+
+            if aligner is not None and not aligner.aligned:
+                raise _RetryIncomplete()
         finally:
             aclose = getattr(stream, "aclose", None)
             if aclose is not None:
@@ -359,7 +540,13 @@ async def _create_job(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text=f"prompt 最长 {MAX_PROMPT_CHARS} 个字符")
 
     stop_words = _parse_stop_words(body.get("stop_words"))
-    job = gateway.create_job(prompt, stop_words)
+    demo = body.get("demo")
+    if demo is not None:
+        if demo not in DEMO_MODES:
+            raise web.HTTPBadRequest(
+                text="demo 必须是 " + " / ".join(sorted(DEMO_MODES))
+            )
+    job = gateway.create_job(prompt, stop_words, None if demo is None else str(demo))
     return _json_response(
         {
             "job_id": job.id,

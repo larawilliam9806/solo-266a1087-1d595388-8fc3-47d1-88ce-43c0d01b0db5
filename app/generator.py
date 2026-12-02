@@ -52,6 +52,20 @@ _TOKEN_SIZES = (1, 2, 1, 3, 2, 1, 2, 1, 3, 1, 2)
 
 _WHITESPACE = re.compile(r"\s+")
 
+# Demo scenario names accepted by :meth:`LocalGenerator.stream`.
+DEMO_FAIL_THEN_ALIGN = "aligned"
+DEMO_FAIL_THEN_MISMATCH = "mismatch"
+
+# The first attempt is cut off after this many tokens, after which the stream
+# raises.  The retry then restarts from the beginning with a different token
+# segmentation, which is how the gateway's prefix alignment becomes visible.
+_FAIL_AFTER_TOKENS = 7
+
+# Offset (in characters) whose character is altered on the mismatch demo's
+# retry.  5 sits inside the prefix the first attempt already published
+# ("您好，退款申请…"), so the retry diverges before any new text is appended.
+_MISMATCH_OFFSET = 5
+
 
 def pick_reply(prompt: str) -> str:
     lowered = (prompt or "").lower()
@@ -61,13 +75,20 @@ def pick_reply(prompt: str) -> str:
     return _GENERIC_REPLY
 
 
-def iter_tokens(text: str) -> list[str]:
-    """Split text into deterministic fragments of 1-3 characters."""
+def iter_tokens(text: str, attempt: int = 0) -> list[str]:
+    """Split text into deterministic fragments of 1-3 characters.
+
+    The retry (``attempt > 0``) uses a different segmentation of the *same*
+    text, so the prefix matches character by character even though token
+    boundaries differ.
+    """
     tokens = []
     index = 0
     step = 0
+    offset = 2 if attempt else 0
+    sizes = _TOKEN_SIZES if not attempt else (2, 1, 3, 1, 2, 3, 1)
     while index < len(text):
-        size = _TOKEN_SIZES[step % len(_TOKEN_SIZES)]
+        size = sizes[(step + offset) % len(sizes)]
         tokens.append(text[index : index + size])
         index += size
         step += 1
@@ -92,9 +113,20 @@ class LocalGenerator:
     def reply_for(self, prompt: str) -> str:
         return pick_reply(prompt)
 
-    async def stream(self, prompt: str) -> AsyncIterator[str]:
+    async def stream(
+        self, prompt: str, *, attempt: int = 0, demo: str | None = None
+    ) -> AsyncIterator[str]:
         text = self.reply_for(prompt)
-        for token in iter_tokens(text):
+        if attempt and demo == DEMO_FAIL_THEN_MISMATCH and len(text) > _MISMATCH_OFFSET:
+            char = text[_MISMATCH_OFFSET]
+            replacement = "X" if char != "X" else "Y"
+            text = text[:_MISMATCH_OFFSET] + replacement + text[_MISMATCH_OFFSET + 1 :]
+
+        tokens = iter_tokens(text, attempt)
+        for position, token in enumerate(tokens):
             if self.token_delay:
                 await asyncio.sleep(self.token_delay)
+            if not attempt and demo in (DEMO_FAIL_THEN_ALIGN, DEMO_FAIL_THEN_MISMATCH):
+                if position >= _FAIL_AFTER_TOKENS:
+                    raise RuntimeError("本地生成器演示故障：首轮生成中断")
             yield token

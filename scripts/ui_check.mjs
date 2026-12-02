@@ -1,4 +1,5 @@
-/* Headless check of the page's JS logic (stop-word parsing + SSE handling).
+/* Headless check of the page's JS logic (stop-word parsing + SSE handling +
+   the two retry demos: aligned prefix and diverging prefix).
 
 Uses only Node built-ins: a tiny DOM/EventSource stub executes the page script
 against the real gateway.  Run with the server already listening.
@@ -70,7 +71,7 @@ function makeElement(tag = "div") {
 }
 
 const ids = {};
-for (const id of ["jobs", "prompt", "stopwords", "start", "clear", "queueInfo", "notice", "toast"]) {
+for (const id of ["jobs", "prompt", "stopwords", "demo", "start", "clear", "queueInfo", "notice", "toast"]) {
   ids[id] = makeElement();
   elements.set(id, ids[id]);
 }
@@ -233,7 +234,94 @@ async function main() {
   assert(/自然结束/.test(a.querySelector(".badge").textContent), "第一条完成");
   assert(/自然结束/.test(b.querySelector(".badge").textContent), "第二条随后完成");
 
+  // ---------- retry demo: first attempt fails, retry aligns the prefix ----
+  ids.prompt.value = "我想申请退款";
+  ids.stopwords.value = "";
+  ids.demo.value = "aligned";
+  ids.start.dispatch("click");
+  await sleep(200);
+  const retryCard = ids.jobs.children[5];
+  const retryOut = retryCard.querySelector(".output");
+  const retryBadge = retryCard.querySelector(".badge");
+  const retryMeta = retryCard.querySelector(".meta");
+  let sawRetryBadge = false;
+  for (let i = 0; i < 300; i++) {
+    const label = retryBadge.textContent;
+    if (/补跑核对前缀/.test(label)) sawRetryBadge = true;
+    if (/自然结束/.test(label)) break;
+    await sleep(20);
+  }
+  assert(sawRetryBadge, "补跑期间卡片显示“首轮出错 · 补跑核对前缀”");
+  assert(/自然结束/.test(retryBadge.textContent), "补跑对齐后任务自然结束");
+  assert(/第 <b>2<\/b> 轮/.test(retryMeta.innerHTML), "元信息标出补跑轮次");
+  // The buffered prefix must not be duplicated: compare with a clean run.
+  const reference = await fullReply(ids);
+  console.log("     retry输出:", JSON.stringify(retryOut.textContent));
+  assert(retryOut.textContent === reference,
+    `补跑只追加新正文，前缀不重复 (${retryOut.textContent.length} vs ${reference.length})`);
+  assert(countOccurrences(retryOut.textContent, "您好") === 1, "补跑后“您好”只出现一次");
+
+  // ---------- retry demo: first attempt fails, retry diverges -----------
+  // The page pauses reception during the retry: buffered text must stay on
+  // screen and, on resume, the buffer is authoritative (nothing replayed).
+  ids.demo.value = "mismatch";
+  ids.start.dispatch("click");
+  await sleep(200);
+  const mismatchCard = ids.jobs.children[7];
+  const mismatchOut = mismatchCard.querySelector(".output");
+  const mismatchBadge = mismatchCard.querySelector(".badge");
+  const mismatchMeta = mismatchCard.querySelector(".meta");
+  const mismatchPause = mismatchCard.querySelector(".pause");
+  // Pause reception while the generator is failing and the retry runs: the
+  // page must not invent text; the server buffer is authoritative.
+  for (let i = 0; i < 60 && mismatchOut.textContent.length === 0; i++) await sleep(20);
+  mismatchPause.dispatch("click");
+  await sleep(150);
+  const pausedRetryLen = mismatchOut.textContent.length;
+  await sleep(900);
+  assert(mismatchOut.textContent.length === pausedRetryLen,
+    "补跑期间暂停接收，页面不再新增正文（以缓冲为准）");
+  mismatchPause.dispatch("click");
+  for (let i = 0; i < 300 && !/已中断/.test(mismatchBadge.textContent); i++) await sleep(20);
+  assert(/已中断/.test(mismatchBadge.textContent), "前缀有出入时卡片标为已中断");
+  assert(mismatchMeta.innerHTML.includes("前缀与已发送正文有出入"), "元信息说明中断原因");
+  assert(mismatchOut.innerHTML.includes("此处中断"), "正文中原卡片标出中断位置");
+  assert(mismatchOut.textContent.startsWith(reference.slice(0, 12)),
+    "中断时保留已进缓冲的正文");
+  assert(!mismatchOut.textContent.includes("X"), "前缀不一致后的补跑正文没有被追加");
+  console.log("     mismatch输出:", JSON.stringify(mismatchOut.textContent.slice(0, 20)));
+
+  // The next queued reply still runs after the interrupted one.
+  ids.prompt.value = "物流";
+  ids.demo.value = "";
+  ids.stopwords.value = "";
+  ids.start.dispatch("click");
+  await sleep(200);
+  const after = ids.jobs.children[8];
+  const afterBadge = after.querySelector(".badge");
+  for (let i = 0; i < 300 && !/自然结束|已停止/.test(afterBadge.textContent); i++) await sleep(30);
+  assert(/自然结束/.test(afterBadge.textContent), "中断后队列里的下一条照常完成");
+
   console.log("ALL UI CHECKS PASS");
+}
+
+async function fullReply(ids) {
+  // Reference text for a demo reply: generate the same prompt without a demo
+  // scenario and collect the page-rendered output.
+  const savedPrompt = ids.prompt.value;
+  const savedDemo = ids.demo.value;
+  ids.prompt.value = "我想申请退款";
+  ids.demo.value = "";
+  ids.stopwords.value = "";
+  ids.start.dispatch("click");
+  await sleep(200);
+  const card = ids.jobs.children[ids.jobs.children.length - 1];
+  const badge = card.querySelector(".badge");
+  for (let i = 0; i < 300 && !/自然结束|已停止/.test(badge.textContent); i++) await sleep(30);
+  const text = card.querySelector(".output").textContent;
+  ids.prompt.value = savedPrompt;
+  ids.demo.value = savedDemo;
+  return text;
 }
 
 function countOccurrences(haystack, needle) {

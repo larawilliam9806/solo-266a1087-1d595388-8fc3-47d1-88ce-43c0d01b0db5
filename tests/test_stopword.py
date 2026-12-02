@@ -126,3 +126,79 @@ def test_random_chunking_never_leaks_stop_word():
             output += stop_filter.flush()
         assert output == expected
         assert stop_filter.matched_word == matched_word
+
+
+def _chunk_events(*texts):
+    return [
+        {"seq": index, "type": "chunk", "data": {"index": index, "text": text}}
+        for index, text in enumerate(texts)
+    ]
+
+
+def test_prefix_aligner_drops_buffered_prefix_across_token_boundaries():
+    from app.stopword import PrefixAligner
+
+    aligner = PrefixAligner(_chunk_events("您", "好，", "退"), 4)
+    assert aligner.feed("您好，") == (False, ""  )
+    assert aligner.feed("退款") == (True, "款")
+    # Once aligned, everything is new text.
+    assert aligner.feed("申请") == (True, "申请")
+    assert aligner.position == 4
+
+
+def test_prefix_aligner_alignment_mid_chunk_and_exact_end():
+    from app.stopword import PrefixAligner
+
+    aligner = PrefixAligner(_chunk_events("abcdef"), 6)
+    assert aligner.feed("abc") == (False, "")
+    assert aligner.feed("defxyz") == (True, "xyz")
+
+    exact = PrefixAligner(_chunk_events("abcdef"), 6)
+    assert exact.feed("abcdef") == (True, "")
+    assert exact.aligned
+
+
+def test_prefix_aligner_detects_mismatch():
+    import pytest
+
+    from app.stopword import PrefixAligner, PrefixMismatch
+
+    aligner = PrefixAligner(_chunk_events("abc"), 3)
+    with pytest.raises(PrefixMismatch) as excinfo:
+        aligner.feed("abX")
+    assert excinfo.value.position == 2
+
+
+def test_prefix_aligner_memory_does_not_grow_with_buffered_text():
+    import tracemalloc
+
+    from app.stopword import PrefixAligner
+
+    def peak_for(total):
+        events = _chunk_events(*["x" * 100] * (total // 100))
+        events.append({"seq": 0, "type": "chunk", "data": {"text": "x" * (total % 100)}})
+        count = sum(len(event["data"]["text"]) for event in events)
+        tracemalloc.start()
+        aligner = PrefixAligner(events, count)
+        for _ in range(10):
+            aligner.feed("x" * 1000)
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        return peak, count, aligner.position
+
+    small_peak, small_count, _ = peak_for(1_000)
+    large_peak, large_count, _ = peak_for(200_000)
+    # The aligner only keeps an index and an offset; a 200x longer buffer must
+    # not need more of its own memory.
+    assert large_count > 100 * small_count
+    assert large_peak <= small_peak + 4096
+
+
+def test_prefix_aligner_skips_non_chunk_events():
+    from app.stopword import PrefixAligner
+
+    events = [{"seq": 0, "type": "start", "data": {}}] + _chunk_events("ab") + [
+        {"seq": 3, "type": "retry", "data": {}}
+    ]
+    aligner = PrefixAligner(events, 2)
+    assert aligner.feed("ab") == (True, "")

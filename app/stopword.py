@@ -17,6 +17,19 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 
+class PrefixMismatch(Exception):
+    """The retried generation no longer matches the buffered prefix."""
+
+    def __init__(self, position: int, buffered: str, retried: str):
+        self.position = position
+        self.buffered = buffered
+        self.retried = retried
+        super().__init__(
+            f"补跑正文与已发送前缀在第 {position + 1} 个字符处不一致"
+            f"（缓冲为 {buffered!r}，补跑为 {retried!r}）"
+        )
+
+
 def _dedupe(stop_words):
     seen = set()
     ordered = []
@@ -121,3 +134,83 @@ class StopWordFilter:
         if self.matched:
             return ""
         return tail
+
+
+@dataclass
+class PrefixAligner:
+    """Check a retried generation against the text already buffered.
+
+    A retried generation restarts from the original request, so it re-produces
+    the prefix that was already published before the failure.  This aligner
+    consumes the retried text character by character and compares it with the
+    buffered text: matched characters are dropped (they are already in the
+    buffer), and the first character after the buffered prefix is returned as
+    the new text to append.
+
+    The comparison cursor only remembers an event index and an offset into the
+    current buffered chunk, so the extra memory it needs is constant and does
+    not grow with the length of the buffered reply.
+
+    ``total`` is the number of characters already published.  ``feed`` returns
+    ``(aligned, remainder)``: ``aligned`` becomes true once the whole buffered
+    prefix has been matched; ``remainder`` is the part of the fed text that
+    follows the prefix.  The first call that returns ``aligned=True`` may carry
+    a non-empty remainder (alignment can happen mid-chunk).  If a character
+    differs, :class:`PrefixMismatch` is raised.
+    """
+
+    events: list[dict]
+    total: int
+    _index: int = field(init=False, default=-1, repr=False)
+    _text: str = field(init=False, default="", repr=False)
+    _offset: int = field(init=False, default=0, repr=False)
+    _position: int = field(init=False, default=0, repr=False)
+
+    def __post_init__(self):
+        if self._position < self.total:
+            self._load_next()
+
+    @property
+    def aligned(self) -> bool:
+        return self._position >= self.total
+
+    @property
+    def position(self) -> int:
+        """How many buffered characters have been matched so far."""
+        return self._position
+
+    def _load_next(self) -> None:
+        while True:
+            self._index += 1
+            if self._index >= len(self.events):
+                # ``total`` must equal the number of buffered characters.
+                raise ValueError("确认前缀长度超过了缓冲正文长度")
+            event = self.events[self._index]
+            if event["type"] == "chunk" and event["data"]["text"]:
+                self._text = event["data"]["text"]
+                self._offset = 0
+                return
+
+    def feed(self, text: str) -> tuple[bool, str]:
+        """Compare ``text`` with the buffered prefix.
+
+        Returns ``(aligned, remainder)``; raises :class:`PrefixMismatch` at the
+        first differing character.  Once aligned, every call returns the whole
+        ``text`` as remainder and no further comparison happens.
+        """
+        if self.aligned:
+            return True, text
+        index = 0
+        while index < len(text) and self._position < self.total:
+            if self._offset >= len(self._text):
+                self._load_next()
+            if self._text[self._offset] != text[index]:
+                raise PrefixMismatch(self._position, self._text[self._offset], text[index])
+            self._offset += 1
+            self._position += 1
+            index += 1
+        if self._position >= self.total:
+            return True, text[index:]
+        return False, ""
+
+
